@@ -75,6 +75,7 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
     const [replacing, setReplacing] = useState(false);
     const [restoring, setRestoring] = useState(false);
     const [showEmptyDialog, setShowEmptyDialog] = useState(false);
+    const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
 
     const {
         statusColor, statusText, statusDesc, isLangDoc, langDoc, pluginDir,
@@ -187,7 +188,10 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
                 }
                 if (translationJson.dict) {
                     const files = Object.keys(translationJson.dict);
-                    const backedUp = await backup.createBackup(pluginDir, files);
+                    const state = i18n.stateManager.getPluginState(plugin.id);
+                    const backedUp = await backup.createBackup(pluginDir, files, {
+                        appliedVersion: state?.isApplied ? state.pluginVersion : undefined
+                    });
                     if (!backedUp) {
                         throw new Error(t('Manager.Common.Errors.BackupFailed'));
                     }
@@ -313,8 +317,8 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
             await i18n.backupManager.withBackupSession(plugin.id, async backup => {
                 // @ts-ignore
                 const wasEnabled = i18n.app.plugins.enabledPlugins.has(plugin.id);
-                const restored = await backup.restoreBackup(pluginDir);
-                if (restored) {
+                const result = await backup.restoreBackupWithResult(pluginDir);
+                if (result === 'restored') {
                     i18n.stateManager.deletePluginState(plugin.id);
                     if (wasEnabled) {
                         const reloaded = await reloadPlugin(plugin.id);
@@ -324,8 +328,12 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
                         }
                     }
                     i18n.notice.result(true);
+                } else if (result === 'missing') {
+                    setShowRecoveryDialog(true);
                 } else {
-                    i18n.notice.result(false, t('Manager.Plugins.Errors.BackupNotFound'));
+                    i18n.notice.result(false, result === 'version-mismatch'
+                        ? t('Manager.Plugins.Errors.BackupVersionMismatch')
+                        : t('Manager.Common.Errors.RestoreFailed'));
                 }
             });
         } catch (error) {
@@ -336,9 +344,52 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
         }
     };
 
+    const handleConfirmOriginalRestored = async () => {
+        if (restoring) return;
+        setRestoring(true);
+        try {
+            await i18n.backupManager.withBackupSession(plugin.id, async backup => {
+                if (!i18n.stateManager.getPluginState(plugin.id)?.isApplied) return;
+                if (backup.hasSnapshot()) {
+                    i18n.notice.result(false, t('Manager.Plugins.Errors.BackupFoundRetry'));
+                    return;
+                }
+                i18n.stateManager.clearAppliedPluginState(plugin.id);
+                i18n.notice.result(true, t('Manager.Plugins.Notices.AppliedStateCleared'));
+            });
+        } catch (error) {
+            console.error(`[i18n] Failed to clear applied state for [${plugin.id}]:`, error);
+            i18n.notice.result(false, t('Manager.Plugins.Errors.ClearAppliedStateFailed'));
+        } finally {
+            setShowRecoveryDialog(false);
+            setRestoring(false);
+            refreshParent();
+        }
+    };
+
+    const recoveryDialog = (
+        <Dialog open={showRecoveryDialog} onOpenChange={setShowRecoveryDialog}>
+            <DialogContent className="sm:max-w-[425px] rounded-none border-border/60">
+                <DialogHeader>
+                    <DialogTitle>{t('Manager.Plugins.Errors.BackupNotFound')}</DialogTitle>
+                    <DialogDescription>{t('Manager.Plugins.Dialogs.RecoverAppliedStateDesc')}</DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                    <Button variant="outline" onClick={() => setShowRecoveryDialog(false)} disabled={restoring}>
+                        {t('Common.Actions.Cancel')}
+                    </Button>
+                    <Button onClick={handleConfirmOriginalRestored} disabled={restoring}>
+                        {t('Manager.Plugins.Dialogs.ConfirmOriginalRestored')}
+                    </Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    );
+
     if (viewMode === 'grid') {
         return (
             <div className="group relative flex flex-col h-[200px] border rounded-none bg-card/85 text-card-foreground shadow-xs hover:shadow-lg hover:bg-muted/30 transition-all duration-300 overflow-hidden border-border/60 backdrop-blur-md">
+                {recoveryDialog}
                 {/* Side Status Accent */}
                 {/* Side Status Accent */}
                 <div className={cn("absolute left-0 top-0 bottom-0 w-[4px] transition-colors duration-300 z-10 bg-opacity-100", statusColor)} />
@@ -510,6 +561,7 @@ export const PluginItem: React.FC<PluginItemProps> = React.memo(({ plugin, i18n,
 
     return (
         <div className="group relative border rounded-none bg-card/75 text-card-foreground shadow-xs hover:shadow-md hover:bg-muted/20 transition-all duration-300 px-4 py-1.5 w-full border-border/50 overflow-hidden backdrop-blur-md">
+            {recoveryDialog}
             {/* Side Status Accent */}
             {/* Side Status Accent */}
             <div className={cn("absolute left-0 top-0 bottom-0 w-[3px] transition-colors duration-300 z-10 bg-opacity-100", statusColor)} />

@@ -63,6 +63,28 @@ export class StateManager {
         }
     }
 
+    /** 恢复确认必须先持久化，避免应用记录在退出或写入失败后重新出现。 */
+    public clearAppliedPluginState(id: string): void {
+        if (!this.data.plugins[id]?.isApplied) return;
+
+        const next = { ...this.data, plugins: { ...this.data.plugins } };
+        delete next.plugins[id];
+        const mode = fs.statSync(this.path, { throwIfNoEntry: false })?.mode;
+        const temporaryDir = fs.mkdtempSync(path.join(path.dirname(this.path), '.states-'));
+        try {
+            const temporaryPath = path.join(temporaryDir, 'states.json');
+            fs.writeJsonSync(temporaryPath, next, { spaces: 4, mode });
+            fs.renameSync(temporaryPath, this.path);
+            this.data = next;
+        } finally {
+            try {
+                fs.removeSync(temporaryDir);
+            } catch (error) {
+                console.warn('[i18n] Failed to clean temporary translation state:', error);
+            }
+        }
+    }
+
     /**
      * 清理所有状态记录
      */

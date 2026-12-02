@@ -19,9 +19,15 @@ const ui = Object.fromEntries([
     'DropdownMenuSeparator', 'Dialog', 'DialogContent', 'DialogDescription',
     'DialogFooter', 'DialogHeader', 'DialogTitle'
 ].map((name) => [name, name]));
+let renderHooks;
 const react = {
     memo: (component) => component,
-    useState: (initial) => [initial, () => {}],
+    useState(initial) {
+        const { values, index } = renderHooks;
+        renderHooks.index++;
+        if (index >= values.length) values[index] = initial;
+        return [values[index], (value) => { values[index] = value; }];
+    },
     useMemo: (calculate) => calculate()
 };
 
@@ -79,25 +85,27 @@ const original = 'module.exports = { label: "English" };\n';
 function mockBackupSession(t, backup, override) {
     const withBackupSession = backup.withBackupSession.bind(backup);
     return t.mock.method(backup, 'withBackupSession', (id, operation) => (
-        withBackupSession(id, (session) => operation({
-            createBackup: (...args) => session.createBackup(...args),
-            getBackupContent: (...args) => session.getBackupContent(...args),
-            restoreBackup: (...args) => session.restoreBackup(...args),
-            ...override(session)
-        }))
+        withBackupSession(id, (session) => operation({ ...session, ...override(session) }))
     ));
 }
 
-function findActionButton(node, action) {
-    if (Array.isArray(node)) return node.map((child) => findActionButton(child, action)).find(Boolean);
+function findNode(node, predicate) {
+    if (Array.isArray(node)) return node.map((child) => findNode(child, predicate)).find(Boolean);
     if (!node || typeof node !== 'object') return undefined;
-    if (node.type === 'Button' && [node.props.children].flat(Infinity).includes(`Manager.Common.Actions.${action}`)) {
-        return node;
-    }
-    return findActionButton(node.props?.children, action);
+    return predicate(node) ? node : findNode(node.props?.children, predicate);
 }
 
-function fixture(t, { loadSucceeds = false, isApplied = false, reloadSucceeds = true } = {}) {
+function findActionButton(node, action) {
+    return findButton(node, `Manager.Common.Actions.${action}`);
+}
+
+function findButton(node, text) {
+    return findNode(node, (element) => (
+        element.type === 'Button' && [element.props.children].flat(Infinity).includes(text)
+    ));
+}
+
+function fixture(t, { loadSucceeds = false, isApplied = false, reloadSucceeds = true, viewMode = 'list' } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'i18n-manual-backup-test-'));
     t.after(() => fs.removeSync(root));
     const i18nDir = path.join(root, '.obsidian', 'plugins', 'i18n');
@@ -152,21 +160,32 @@ function fixture(t, { loadSucceeds = false, isApplied = false, reloadSucceeds = 
         if (path.dirname(filename) === pluginDir && filename.endsWith('.js')) calls.writes.push(filename);
         return writeFileSync.call(fs, filename, ...args);
     });
-    const tree = PluginItem({
-        plugin, i18n, settings: {}, isEnabled: true, viewMode: 'list',
-        refreshParent: () => {},
-        reloadPlugin: async (id) => {
-            calls.reload.push(id);
-            return reloadSucceeds;
-        },
-        close: () => {},
-        data: {
-            statusColor: 'bg-slate-500', statusText: '', statusDesc: '',
-            isLangDoc: true, langDoc, pluginDir, sources: [], activeSourceId: null,
-            translationFormatMark: true, mainDoc: mainPath,
-            manifestDoc: path.join(pluginDir, 'manifest.json'), isApplied, isTranslated: true
+    const hookValues = [];
+    function render() {
+        renderHooks = { values: hookValues, index: 0 };
+        try {
+            return PluginItem({
+                plugin, i18n, settings: {}, isEnabled: true, viewMode,
+                refreshParent: () => {},
+                reloadPlugin: async (id) => {
+                    calls.reload.push(id);
+                    return reloadSucceeds;
+                },
+                close: () => {},
+                data: {
+                    statusColor: 'bg-slate-500', statusText: '', statusDesc: '',
+                    isLangDoc: fs.existsSync(langDoc), langDoc, pluginDir, sources: [], activeSourceId: null,
+                    translationFormatMark: true, mainDoc: mainPath,
+                    manifestDoc: path.join(pluginDir, 'manifest.json'),
+                    isApplied: !!i18n.stateManager.getPluginState(pluginId)?.isApplied,
+                    isTranslated: true
+                }
+            });
+        } finally {
+            renderHooks = undefined;
         }
-    });
+    }
+    const tree = render();
     const applyButton = findActionButton(tree, 'Apply');
     const restoreButton = findActionButton(tree, 'Restore');
     if (isApplied) {
@@ -175,7 +194,7 @@ function fixture(t, { loadSucceeds = false, isApplied = false, reloadSucceeds = 
         assert.ok(applyButton, '应从真实组件渲染树找到应用按钮');
     }
     return {
-        i18n, calls, initialState, statePath, pluginDir, plugin, writeTranslation,
+        i18n, calls, initialState, statePath, pluginDir, plugin, langDoc, writeTranslation, render,
         writeSource: (file, content) => writeFileSync.call(fs, path.join(pluginDir, file), content),
         writeVersion: (version, content) => {
             plugin.version = version;
@@ -347,4 +366,115 @@ test('手动恢复文件后重载返回 false 时报告重载失败，不发送�
     assert.ok(f.calls.notices.some(({ kind, args }) => (
         kind === 'result' && args[0] === false && args[1].includes('Manager.Common.Errors.RestoredReloadFailed')
     )));
+});
+
+const confirmRecoveryKey = 'Manager.Plugins.Dialogs.ConfirmOriginalRestored';
+function findRecoveryDialog(tree) {
+    return findNode(tree, (node) => (
+        node.type === 'Dialog' && node.props.open && findButton(node, confirmRecoveryKey)
+    ));
+}
+
+for (const [viewMode, name] of [['list', '列表'], ['grid', '网格']]) {
+    test(`${name}确认已恢复原版后可使用保留的译文重新应用并还原`, async (t) => {
+        const f = fixture(t, { viewMode, isApplied: true, loadSucceeds: true });
+        const otherState = { id: 'other', isApplied: true, pluginVersion: '2.0.0', translationVersion: '2.0.0' };
+        f.i18n.stateManager.setPluginState(otherState.id, otherState);
+        const translation = fs.readFileSync(f.langDoc);
+
+        await f.restore();
+        const dialog = findRecoveryDialog(f.render());
+        assert.ok(dialog, '无备份时应提示确认已恢复原版');
+        assert.equal(f.i18n.stateManager.getPluginState(pluginId).isApplied, true);
+        await findButton(dialog, confirmRecoveryKey).props.onClick();
+
+        assert.equal(f.i18n.stateManager.getPluginState(pluginId), undefined);
+        const persistedStates = new StateManager(f.i18n);
+        assert.deepEqual(persistedStates.getAllPluginStates(), { [otherState.id]: otherState });
+        assert.deepEqual(fs.readFileSync(f.langDoc), translation);
+        assert.equal(f.readMain(), original);
+        assert.deepEqual(f.calls.writes, []);
+        assert.deepEqual(f.calls.reload, []);
+        assert.equal(f.i18n.backupManager.hasBackup(pluginId), false);
+
+        const applyButton = findActionButton(f.render(), 'Apply');
+        assert.ok(applyButton, '清理记录后应重新显示应用按钮');
+        await applyButton.props.onClick();
+        assert.equal(f.readMain(), original.replace('English', '中文'));
+        assert.equal(f.i18n.backupManager.hasBackup(pluginId), true);
+
+        await findActionButton(f.render(), 'Restore').props.onClick();
+        assert.equal(f.readMain(), original);
+        assert.deepEqual(f.calls.reload, [pluginId]);
+        assert.deepEqual(fs.readFileSync(f.langDoc), translation);
+    });
+}
+
+test('取消确认或确认前备份重新出现时保留应用记录', async (t) => {
+    const f = fixture(t, { isApplied: true });
+    await f.restore();
+    const dialog = findRecoveryDialog(f.render());
+    assert.ok(dialog);
+    findButton(dialog, 'Common.Actions.Cancel').props.onClick();
+    assert.equal(findRecoveryDialog(f.render()), undefined);
+    assert.equal(fs.readFileSync(f.statePath, 'utf8'), f.initialState);
+
+    await findActionButton(f.render(), 'Restore').props.onClick();
+    const secondDialog = findRecoveryDialog(f.render());
+    assert.ok(secondDialog);
+    assert.equal(await f.i18n.backupManager.createBackup(pluginId, f.pluginDir, ['main.js']), true);
+    await findButton(secondDialog, confirmRecoveryKey).props.onClick();
+
+    assert.equal(fs.readFileSync(f.statePath, 'utf8'), f.initialState);
+    assert.equal(f.i18n.backupManager.hasBackup(pluginId), true);
+    assert.equal(findRecoveryDialog(f.render()), undefined);
+    assert.deepEqual(f.calls.writes, []);
+    assert.deepEqual(f.calls.reload, []);
+});
+
+test('确认后状态文件写入失败时保留磁盘和内存中的旧记录', async (t) => {
+    const f = fixture(t, { isApplied: true });
+    const initialState = { ...f.i18n.stateManager.getPluginState(pluginId) };
+    const stateDir = path.dirname(f.statePath);
+    const stateFiles = fs.readdirSync(stateDir).sort();
+    const renameSync = fs.renameSync;
+    const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+        if (to === f.statePath) throw new Error('模拟状态文件替换失败');
+        return renameSync.call(fs, from, to);
+    });
+
+    await f.restore();
+    const dialog = findRecoveryDialog(f.render());
+    assert.ok(dialog);
+    await findButton(dialog, confirmRecoveryKey).props.onClick();
+
+    assert.ok(rename.mock.calls.some(({ arguments: [, to] }) => to === f.statePath));
+    assert.deepEqual(f.i18n.stateManager.getPluginState(pluginId), initialState);
+    assert.equal(fs.readFileSync(f.statePath, 'utf8'), f.initialState);
+    assert.deepEqual(fs.readdirSync(stateDir).sort(), stateFiles);
+    assert.equal(findActionButton(f.render(), 'Apply'), undefined);
+    assert.equal(f.readMain(), original);
+    assert.deepEqual(f.calls.writes, []);
+    assert.ok(f.calls.notices.some(({ kind, args }) => (
+        kind === 'result' && args[0] === false && args[1] === 'Manager.Plugins.Errors.ClearAppliedStateFailed'
+    )));
+    assert.equal(f.calls.notices.some(({ kind, args }) => kind === 'result' && args[0] === true), false);
+});
+
+test('旧的应用入口遇到同版本已应用但无备份时不把译文保存为原文', async (t) => {
+    const f = fixture(t, { loadSucceeds: true });
+    const translated = original.replace('English', '已有译文');
+    f.writeSource('main.js', translated);
+    const currentState = { ...f.i18n.stateManager.getPluginState(pluginId), isApplied: true };
+    f.i18n.stateManager.setPluginState(pluginId, currentState);
+
+    await f.apply();
+
+    assert.equal(f.i18n.backupManager.hasBackup(pluginId), false);
+    assert.equal(f.readMain(), translated);
+    assert.deepEqual(f.calls.writes, []);
+    assert.deepEqual(f.calls.reload, []);
+    assert.deepEqual(f.calls.enable, []);
+    assert.deepEqual(f.calls.disable, []);
+    assert.deepEqual(fs.readJsonSync(f.statePath).plugins[pluginId], currentState);
 });

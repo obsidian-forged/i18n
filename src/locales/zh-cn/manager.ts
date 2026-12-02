@@ -113,7 +113,9 @@ export default {
         },
         Dialogs: {
             EmptyTranslationTitle: "未检测到翻译内容",
-            EmptyTranslationDesc: "当前选择的翻译源尚未进行任何实质性翻译（译文与原文完全一致）。应用此文件后，插件界面语言将不会发生任何变化。建议您先在编辑器中完成翻译后再应用。"
+            EmptyTranslationDesc: "当前选择的翻译源尚未进行任何实质性翻译（译文与原文完全一致）。应用此文件后，插件界面语言将不会发生任何变化。建议您先在编辑器中完成翻译后再应用。",
+            RecoverAppliedStateDesc: "请先从官方渠道重新安装当前版本，恢复插件的原始文件。确认后只清除该插件的应用记录，保留译文。下次应用时将以当前文件创建原文备份。",
+            ConfirmOriginalRestored: "已恢复原版，清除应用记录"
         },
         Hints: {
             NoTransDesc: "暂无本地语言数据",
@@ -127,10 +129,14 @@ export default {
             SyntaxError: "JavaScript 语法损坏，已终止应用: {{file}}",
             MainNotFound: "未找到 main.js 文件",
             BackupNotFound: "备份文件不存在，无法还原",
+            BackupVersionMismatch: "备份来源版本未知或与当前插件版本不符，请保留备份并核对插件版本。",
+            BackupFoundRetry: "检测到备份文件，应用记录已保留，请重新尝试还原。",
+            ClearAppliedStateFailed: "无法清除应用记录，请检查 i18n 配置目录的写入权限后重试。",
             PluginProcessFailed: "处理插件 {{id}} 时出错"
         },
         Notices: {
             ApplyPluginSuccess: "{{id}} 翻译应用成功",
+            AppliedStateCleared: "已清除应用记录，现在可以重新应用译文。",
             ReloadPlugin: "准备重启插件: {{id}}",
             ReloadSuccess: "插件重载成功",
             ExtractSuccess: "提取成功"

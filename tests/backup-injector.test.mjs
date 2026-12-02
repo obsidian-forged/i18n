@@ -47,9 +47,7 @@ function mockBackupSession(t, backup, override) {
     const withBackupSession = backup.withBackupSession.bind(backup);
     return t.mock.method(backup, 'withBackupSession', (id, operation) => (
         withBackupSession(id, (session) => operation({
-            createBackup: (...args) => session.createBackup(...args),
-            getBackupContent: (...args) => session.getBackupContent(...args),
-            restoreBackup: (...args) => session.restoreBackup(...args),
+            ...session,
             ...override(session)
         }))
     ));
@@ -129,6 +127,9 @@ function fixture(t) {
     return {
         root, pluginDir, app, i18n, injector, notices, translationInputs,
         backup: i18n.backupManager, writeVersion, writeTranslation, setApplied,
+        restoreWithResult: () => i18n.backupManager.withBackupSession(pluginId, (backup) => (
+            backup.restoreBackupWithResult(pluginDir)
+        )),
         readMain: () => fs.readFileSync(path.join(pluginDir, 'main.js'), 'utf8')
     };
 }
@@ -163,7 +164,7 @@ test('恢复旧版本快照时拒绝覆盖已安装的新版插件', async (t) =
     const f = fixture(t);
     assert.equal(await f.backup.createBackup(pluginId, f.pluginDir, ['main.js']), true);
     f.writeVersion('2.0.0', originalV2);
-    assert.equal(await f.backup.restoreBackup(pluginId, f.pluginDir), false);
+    assert.equal(await f.restoreWithResult(), 'version-mismatch');
     assert.equal(f.readMain(), originalV2);
     assert.equal(f.backup.hasBackup(pluginId), true);
 });
@@ -191,8 +192,59 @@ test('同版本重复应用始终从原文翻译，恢复后原文不变', async
     assert.equal(await f.injector.applyToPlugin(pluginId), true);
     assert.deepEqual(f.translationInputs, [originalV1, originalV1]);
     assert.equal(f.readMain(), originalV1.replace('English', '第二份译文'));
-    assert.equal(await f.backup.restoreBackup(pluginId, f.pluginDir), true);
+    assert.equal(await f.restoreWithResult(), 'restored');
     assert.equal(f.readMain(), originalV1);
+});
+
+test('同版本已应用但无原文备份时，注入器拒绝把当前文件当成原文', async (t) => {
+    const f = fixture(t);
+    const translated = originalV1.replace('English', '已有译文');
+    f.writeVersion('1.0.0', translated);
+    f.setApplied();
+    const statePath = path.join(f.root, '.obsidian', 'plugins', 'i18n', 'states.json');
+    const initialState = fs.readFileSync(statePath, 'utf8');
+
+    assert.equal(await f.restoreWithResult(), 'missing');
+    assert.equal(await f.injector.applyToPlugin(pluginId), false);
+    assert.equal(f.readMain(), translated);
+    assert.deepEqual(f.translationInputs, []);
+    assert.equal(f.backup.hasBackup(pluginId), false);
+    assert.equal(fs.readFileSync(statePath, 'utf8'), initialState);
+    assert.deepEqual(f.i18n.stateManager.getPluginState(pluginId), JSON.parse(initialState).plugins[pluginId]);
+});
+
+test('已应用当前版本但只剩旧版备份时，注入器保留源码和旧备份', async (t) => {
+    const f = fixture(t);
+    assert.equal(await f.backup.createBackup(pluginId, f.pluginDir, ['main.js']), true);
+    const translated = originalV2.replace('English', '已有译文');
+    f.writeVersion('2.0.0', translated);
+    f.setApplied('2.0.0');
+
+    assert.equal(await f.injector.applyToPlugin(pluginId), false);
+    assert.equal(f.readMain(), translated);
+    assert.deepEqual(f.translationInputs, []);
+    assert.equal(await f.backup.getBackupContent(pluginId, 'main.js'), originalV1);
+    assert.equal(await f.restoreWithResult(), 'version-mismatch');
+});
+
+test('同版本的旧快照缺少待修改文件的原文时，注入器保留当前文件和快照', async (t) => {
+    const f = fixture(t);
+    const translated = originalV1.replace('English', '已有译文');
+    f.writeVersion('1.0.0', translated);
+    f.setApplied();
+    const statePath = path.join(f.root, '.obsidian', 'plugins', 'i18n', 'states.json');
+    const initialState = fs.readFileSync(statePath, 'utf8');
+    const backupDir = f.backup.getPluginBackupDir(pluginId);
+    const stylesBackup = gzipSync('original styles');
+    fs.outputFileSync(path.join(backupDir, 'styles.css.gz'), stylesBackup);
+
+    assert.equal(await f.injector.applyToPlugin(pluginId), false);
+    assert.equal(f.readMain(), translated);
+    assert.deepEqual(f.translationInputs, []);
+    assert.deepEqual(fs.readdirSync(backupDir), ['styles.css.gz']);
+    assert.deepEqual(fs.readFileSync(path.join(backupDir, 'styles.css.gz')), stylesBackup);
+    assert.equal(fs.readFileSync(statePath, 'utf8'), initialState);
+    assert.deepEqual(f.i18n.stateManager.getPluginState(pluginId), JSON.parse(initialState).plugins[pluginId]);
 });
 
 test('备份返回失败时注入器不写目标、不翻译也不更新状态', async (t) => {
@@ -449,7 +501,7 @@ test('无法判断版本的旧备份拒绝用于恢复且保留备份', async (t
     fs.writeFileSync(legacyPath, gzipSync('unknown old version'));
     const content = await f.backup.getBackupContent(pluginId, 'main.js', f.pluginDir).catch(() => null);
     assert.equal(content, null);
-    assert.equal(await f.backup.restoreBackup(pluginId, f.pluginDir), false);
+    assert.equal(await f.restoreWithResult(), 'version-mismatch');
     assert.equal(f.readMain(), originalV1);
     assert.equal(fs.existsSync(legacyPath), true);
 });
@@ -477,7 +529,7 @@ test('多文件快照含损坏 gzip 时不部分恢复且保留所有备份', as
     fs.writeFileSync(path.join(f.backup.getPluginBackupDir(pluginId), 'z-last.js.gz'), 'broken gzip');
     fs.writeFileSync(path.join(f.pluginDir, 'main.js'), 'current main');
     fs.writeFileSync(secondPath, 'current second');
-    assert.equal(await f.backup.restoreBackup(pluginId, f.pluginDir), false);
+    assert.equal(await f.restoreWithResult(), 'failed');
     assert.equal(f.readMain(), 'current main');
     assert.equal(fs.readFileSync(secondPath, 'utf8'), 'current second');
     assert.equal(fs.existsSync(path.join(f.backup.getPluginBackupDir(pluginId), 'main.js.gz')), true);
@@ -499,7 +551,7 @@ test('旧格式清理失败时连续恢复仍只使用新版快照并保留版�
     };
     try {
         for (let attempt = 0; attempt < 2; attempt++) {
-            assert.equal(await f.backup.restoreBackup(pluginId, f.pluginDir), false);
+            assert.equal(await f.restoreWithResult(), 'failed');
             assert.equal(f.readMain(), originalV2);
             assert.equal(fs.existsSync(path.join(f.backup.getPluginBackupDir(pluginId), '.backup-info.json')), true);
             assert.equal(await f.backup.getBackupContent(pluginId, 'main.js', f.pluginDir), originalV2);

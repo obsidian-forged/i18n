@@ -105,7 +105,10 @@ export class InjectorManager {
             // 3. 基础备份 (如果尚未备份)
             // 注意：这里的备份是指对目标插件源码的备份，防止搞坏
             const files = Object.keys(translationJson.dict);
-            const backedUp = await backup.createBackup(pluginDir, files);
+            const state = this.i18n.stateManager.getPluginState(plugin.id);
+            const backedUp = await backup.createBackup(pluginDir, files, {
+                appliedVersion: state?.isApplied ? state.pluginVersion : undefined
+            });
             if (!backedUp) {
                 throw new Error(t('Manager.Common.Errors.BackupFailed'));
             }

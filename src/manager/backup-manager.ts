@@ -7,16 +7,28 @@ const gzip = promisify(zlib.gzip);
 const gunzip = promisify(zlib.gunzip);
 const BACKUP_METADATA_FILE = '.backup-info.json';
 
+// 只将确实不存在的路径视为缺失，其他文件系统异常交给调用方处理。
+const snapshotEntryExists = (file: string): boolean => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+
 interface BackupMetadata {
     version: string;
     files?: string[];
 }
 
+interface BackupOptions {
+    force?: boolean;
+    appliedVersion?: string;
+}
+
+type RestoreResult = 'restored' | 'missing' | 'version-mismatch' | 'failed';
+
 /** 同一资源的应用和恢复共用会话，覆盖文件、状态及重载的完整操作。 */
 export interface BackupSession {
-    createBackup(pluginDir: string, files: string[], force?: boolean): Promise<boolean>;
+    createBackup(pluginDir: string, files: string[], options?: BackupOptions): Promise<boolean>;
     getBackupContent(file: string, pluginDir?: string): Promise<string | null>;
     restoreBackup(pluginDir: string): Promise<boolean>;
+    restoreBackupWithResult(pluginDir: string): Promise<RestoreResult>;
+    hasSnapshot(): boolean;
 }
 
 export class BackupManager {
@@ -73,16 +85,18 @@ export class BackupManager {
 
     public async withBackupSession<T>(pluginId: string, operation: (backup: BackupSession) => Promise<T>): Promise<T> {
         return this.withResourceLock(pluginId, () => operation({
-            createBackup: (pluginDir, files, force = false) => this.createSnapshot(pluginId, pluginDir, files, force),
+            createBackup: (pluginDir, files, options) => this.createSnapshot(pluginId, pluginDir, files, options),
             getBackupContent: (file, pluginDir) => this.readBackupContent(pluginId, file, pluginDir),
-            restoreBackup: pluginDir => this.restoreSnapshot(pluginId, pluginDir)
+            restoreBackup: async pluginDir => (await this.restoreSnapshot(pluginId, pluginDir)) === 'restored',
+            restoreBackupWithResult: pluginDir => this.restoreSnapshot(pluginId, pluginDir),
+            hasSnapshot: () => this.hasSnapshot(pluginId)
         }));
     }
 
     /** 恢复上次交换中断时移走的原始快照，不能把已汉化文件重新备份为原文。 */
     private async recoverPendingSnapshot(pluginId: string): Promise<void> {
         const pendingPath = this.getPendingPath(pluginId);
-        if (!(await fs.pathExists(pendingPath))) return;
+        if (!snapshotEntryExists(pendingPath)) return;
 
         const pending = await fs.readJson(pendingPath);
         const previousDir = pending.previousDir;
@@ -92,7 +106,7 @@ export class BackupManager {
         }
 
         const backupDir = this.getPluginBackupDir(pluginId);
-        if (!(await fs.pathExists(backupDir))) {
+        if (!snapshotEntryExists(backupDir)) {
             const previousPath = path.join(this.backupDir, previousDir);
             await fs.rename(previousPath, backupDir);
         }
@@ -112,7 +126,7 @@ export class BackupManager {
 
     private async readMetadata(pluginId: string): Promise<BackupMetadata | undefined> {
         const versionPath = this.getVersionPath(pluginId);
-        if (!(await fs.pathExists(versionPath))) return undefined;
+        if (!snapshotEntryExists(versionPath)) return undefined;
 
         const metadata = await fs.readJson(versionPath);
         if (!metadata || typeof metadata.version !== 'string' || !metadata.version) {
@@ -138,12 +152,10 @@ export class BackupManager {
         return manifest.version;
     }
 
-    private async checkVersion(pluginId: string, pluginDir: string): Promise<void> {
+    private async matchesVersion(pluginId: string, pluginDir: string): Promise<boolean> {
         const backupVersion = await this.getBackupVersion(pluginId);
         const currentVersion = await this.getCurrentVersion(pluginDir);
-        if (!backupVersion || backupVersion !== currentVersion) {
-            throw new Error('备份来源版本与当前版本不一致，已停止使用旧备份');
-        }
+        return backupVersion === currentVersion;
     }
 
     /** 先完整解压校验，再允许调用方写入，避免损坏备份造成部分恢复。 */
@@ -162,7 +174,7 @@ export class BackupManager {
                 }
             }
         };
-        if (await fs.pathExists(backupDir)) await readDirectory(backupDir);
+        if (snapshotEntryExists(backupDir)) await readDirectory(backupDir);
 
         if (metadata?.files) {
             const expectedFiles = new Set(metadata.files.map(file => path.normalize(file)));
@@ -173,9 +185,9 @@ export class BackupManager {
             // 旧版可能同时留下部分多文件备份和单文件原文，应按文件合并。
             const legacyPath = this.getLegacyBackupPath(pluginId);
             const uncompressedPath = this.getLegacyUncompressedBackupPath(pluginId);
-            if (await fs.pathExists(legacyPath)) {
+            if (snapshotEntryExists(legacyPath)) {
                 contents.set('main.js', await gunzip(await fs.readFile(legacyPath)));
-            } else if (await fs.pathExists(uncompressedPath)) {
+            } else if (snapshotEntryExists(uncompressedPath)) {
                 contents.set('main.js', await fs.readFile(uncompressedPath));
             }
         }
@@ -191,10 +203,10 @@ export class BackupManager {
      * @returns boolean 备份是否成功
      */
     public async createBackup(pluginId: string, pluginDir: string, files: string[], force: boolean = false): Promise<boolean> {
-        return this.withBackupSession(pluginId, backup => backup.createBackup(pluginDir, files, force));
+        return this.withBackupSession(pluginId, backup => backup.createBackup(pluginDir, files, { force }));
     }
 
-    private async createSnapshot(pluginId: string, pluginDir: string, files: string[], force: boolean): Promise<boolean> {
+    private async createSnapshot(pluginId: string, pluginDir: string, files: string[], options: BackupOptions = {}): Promise<boolean> {
         const pluginBackupDir = this.getPluginBackupDir(pluginId);
         let stagingDir: string | undefined;
 
@@ -204,12 +216,12 @@ export class BackupManager {
                 throw new Error('备份目录被其他文件占用，已停止应用');
             }
             const version = await this.getCurrentVersion(pluginDir);
-            const hasBackup = this.hasBackup(pluginId);
+            const hasBackup = this.hasSnapshot(pluginId);
             const backupVersion = hasBackup ? await this.getBackupVersion(pluginId) : undefined;
             if (hasBackup && !backupVersion) throw new Error('无法确认旧备份的来源版本，已停止应用');
 
             // 同版本复用最初的原文；跨版本必须完整重建，不能混入旧版文件。
-            const contents = !force && hasBackup && backupVersion === version
+            const contents = !options.force && backupVersion === version
                 ? await this.readSnapshot(pluginId)
                 : new Map<string, Buffer>();
             let existingFiles = 0;
@@ -218,7 +230,12 @@ export class BackupManager {
                 if (!(await fs.pathExists(originalPath))) continue;
                 existingFiles++;
                 const backupFile = path.normalize(file);
-                if (!contents.has(backupFile)) contents.set(backupFile, await fs.readFile(originalPath));
+                if (!contents.has(backupFile)) {
+                    if (options.appliedVersion === version) {
+                        throw new Error(`当前版本有应用记录，但缺少 ${backupFile} 的原文备份，已停止应用`);
+                    }
+                    contents.set(backupFile, await fs.readFile(originalPath));
+                }
             }
             if (existingFiles === 0) return false;
 
@@ -280,24 +297,35 @@ export class BackupManager {
         return this.withBackupSession(pluginId, backup => backup.restoreBackup(pluginDir));
     }
 
-    private async restoreSnapshot(pluginId: string, pluginDir: string): Promise<boolean> {
+    private async restoreSnapshot(pluginId: string, pluginDir: string): Promise<RestoreResult> {
         try {
             await this.recoverPendingSnapshot(pluginId);
-            if (!this.hasBackup(pluginId)) return false;
-            await this.checkVersion(pluginId, pluginDir);
+            if (!this.hasSnapshot(pluginId)) return 'missing';
+            if (!await this.matchesVersion(pluginId, pluginDir)) return 'version-mismatch';
             const contents = await this.readSnapshot(pluginId);
-            if (contents.size === 0) return false;
+            if (contents.size === 0) return 'failed';
             for (const [file, content] of contents) {
                 const targetPath = path.join(pluginDir, file);
                 await fs.ensureDir(path.dirname(targetPath));
                 await fs.writeFile(targetPath, content);
             }
             await this.removeSnapshot(pluginId);
-            return true;
+            return 'restored';
         } catch (error) {
             console.error(`[i18n] Restore failed for [${pluginId}]:`, error);
-            return false;
+            return 'failed';
         }
+    }
+
+    /** 只有路径确实不存在才允许重置应用记录，读权限异常或残留的交换记录不算缺失。 */
+    private hasSnapshot(pluginId: string): boolean {
+        const paths = [
+            this.getPluginBackupDir(pluginId),
+            this.getLegacyBackupPath(pluginId),
+            this.getLegacyUncompressedBackupPath(pluginId),
+            this.getPendingPath(pluginId)
+        ];
+        return paths.some(snapshotEntryExists);
     }
 
     /**
@@ -320,7 +348,9 @@ export class BackupManager {
 
     private async readBackupContent(pluginId: string, file: string, pluginDir?: string): Promise<string | null> {
         await this.recoverPendingSnapshot(pluginId);
-        if (pluginDir) await this.checkVersion(pluginId, pluginDir);
+        if (pluginDir && !await this.matchesVersion(pluginId, pluginDir)) {
+            throw new Error('备份来源版本与当前版本不一致，已停止使用旧备份');
+        }
         const contents = await this.readSnapshot(pluginId);
         return contents.get(path.normalize(file))?.toString() ?? null;
     }

@@ -56,6 +56,8 @@ A backup creation or read failure stops the current apply before further target-
 
 Check the reported error and the target plugin's installation and version. If the current backup is unavailable, obtain the original files for the current version from the target plugin's release channel. Confirm that the plugin can load before continuing with translation work.
 
+Starting with 2.0.29, if a plugin still has an applied record and `还原` finds no backup, i18n offers a recovery action. Restore all original files for the current version from the official release and confirm the plugin can load, then click `已恢复原版，清除应用记录`. This clears only that plugin's applied record and keeps the translations. The next apply creates a backup from the current files.
+
 ### Apply reports a plugin reload failure
 
 If the target plugin fails its test load or reload, the current implementation attempts a rollback and checks whether the original plugin can load again. Check the rollback and reload results before returning to the editor to inspect the recently edited rows.
