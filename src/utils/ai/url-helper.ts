@@ -38,3 +38,26 @@ export function normalizeOpenAIUrl(url: string | undefined): string | undefined 
     // 3. 返回基础路径 (不带 /v1，由调用方根据需要拼接)
     return normalized;
 }
+
+const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
+
+/** 为 Ollama 和 LM Studio 生成请求端点，保留反向代理的路径前缀。 */
+export function resolveLocalModelEndpoints(url?: string) {
+    const address = url?.trim() || OLLAMA_DEFAULT_URL;
+    const serverUrl = address.match(/^https?:\/\/[^/?#]+/i)?.[0] ?? '';
+    const pathAndSuffix = address.slice(serverUrl.length);
+    const path = pathAndSuffix.match(/^[^?#]*/)?.[0] ?? '';
+    const suffix = pathAndSuffix.slice(path.length);
+    const rootPath = path
+        .replace(/\/+$/, '')
+        .replace(/\/v1(?:\/(?:chat\/completions|models))?$/i, '')
+        .replace(/\/+$/, '');
+    const rootUrl = `${serverUrl}${rootPath}`;
+    const apiUrl = `${rootUrl}/v1`;
+
+    return {
+        modelsUrl: `${apiUrl}/models${suffix}`,
+        nativeModelsUrl: `${rootUrl}/api/tags${suffix}`,
+        chatCompletionsUrl: `${apiUrl}/chat/completions${suffix}`,
+    };
+}

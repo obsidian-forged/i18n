@@ -8,14 +8,24 @@
  * - 支持从 Ollama 获取已安装模型列表
  */
 
-import { requestUrl } from "obsidian";
+import { requestUrl, type RequestUrlResponse } from "obsidian";
 import { RegexItem, AstItem } from "../views/plugin_editor/types";
 import { ThemeTranslationItem } from "../views/theme_editor/types";
 import { useGlobalStoreInstance } from "~/utils";
+import { resolveLocalModelEndpoints } from "../utils/ai/url-helper";
 import { BaseProvider } from "./base-provider";
 
-/** Ollama 默认端点 */
-export const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
+function getOllamaHttpError(response: RequestUrlResponse): Error {
+    const status = `Ollama API 错误: HTTP ${response.status}`;
+    try {
+        const error = response.json?.error;
+        const message = typeof error === 'string' ? error : error?.message;
+        return new Error(typeof message === 'string' && message ? `${status}: ${message}` : status);
+    } catch {
+        // 读取非 JSON 错误页的 json 属性会抛错，保留原始 HTTP 状态。
+        return new Error(status);
+    }
+}
 
 export class OllamaTranslationService extends BaseProvider {
 
@@ -29,11 +39,8 @@ export class OllamaTranslationService extends BaseProvider {
         return activeProfile?.model || 'qwen2.5';
     }
 
-    /** 获取 Ollama 端点地址 */
-    private getBaseUrl(): string {
-        const activeProfile = this.getActiveProfile();
-        const url = activeProfile?.url || OLLAMA_DEFAULT_URL;
-        return url.replace(/\/+$/, '');
+    private getChatCompletionsUrl(): string {
+        return resolveLocalModelEndpoints(this.getActiveProfile()?.url).chatCompletionsUrl;
     }
 
     // ======================== 核心 API 调用 ========================
@@ -42,9 +49,8 @@ export class OllamaTranslationService extends BaseProvider {
      * 调用 Ollama 的 OpenAI 兼容 API
      */
     private async callOllama(items: any[], systemPrompt: string, signal?: AbortSignal, maxRetries = 2): Promise<any[]> {
-        const baseUrl = this.getBaseUrl();
+        const url = this.getChatCompletionsUrl();
         const model = this.getModelName();
-        const url = `${baseUrl}/v1/chat/completions`;
 
         const requestBody = {
             model,
@@ -85,8 +91,7 @@ export class OllamaTranslationService extends BaseProvider {
                 const response = await Promise.race([responsePromise, timeoutPromise]);
 
                 if (response.status !== 200) {
-                    const errorMsg = response.json?.error?.message || `HTTP ${response.status}`;
-                    throw new Error(`Ollama API 错误: ${errorMsg}`);
+                    throw getOllamaHttpError(response);
                 }
 
                 const data = response.json;
@@ -158,22 +163,22 @@ export class OllamaTranslationService extends BaseProvider {
      * 永远拉不到模型。现改为先试覆盖面更广的 OpenAI 兼容协议，再退回 Ollama 原生。
      */
     public static async fetchModels(baseUrl?: string): Promise<string[]> {
-        const url = (baseUrl || OLLAMA_DEFAULT_URL).replace(/\/+$/, '');
+        const { modelsUrl, nativeModelsUrl } = resolveLocalModelEndpoints(baseUrl);
 
         // 检查缓存
         const now = Date.now();
-        const cached = this.modelsCache[url];
+        const cached = this.modelsCache[modelsUrl];
         if (cached && now - cached.timestamp < 5 * 60 * 1000) {
             return cached.models;
         }
 
         const models =
-            (await this.fetchViaOpenAICompat(url)) ??
-            (await this.fetchViaOllamaTags(url)) ??
+            (await this.fetchViaOpenAICompat(modelsUrl)) ??
+            (await this.fetchViaOllamaTags(nativeModelsUrl)) ??
             [];
 
         if (models.length > 0) {
-            this.modelsCache[url] = { models, timestamp: now };
+            this.modelsCache[modelsUrl] = { models, timestamp: now };
         }
         return models;
     }
@@ -182,7 +187,7 @@ export class OllamaTranslationService extends BaseProvider {
     private static async fetchViaOpenAICompat(url: string): Promise<string[] | null> {
         try {
             const response = await requestUrl({
-                url: `${url}/v1/models`,
+                url,
                 method: 'GET',
                 throw: false
             });
@@ -206,7 +211,7 @@ export class OllamaTranslationService extends BaseProvider {
     private static async fetchViaOllamaTags(url: string): Promise<string[] | null> {
         try {
             const response = await requestUrl({
-                url: `${url}/api/tags`,
+                url,
                 method: 'GET',
                 throw: false
             });
@@ -232,9 +237,8 @@ export class OllamaTranslationService extends BaseProvider {
         systemPrompt: string,
         signal?: AbortSignal
     ): Promise<string> {
-        const baseUrl = this.getBaseUrl();
+        const url = this.getChatCompletionsUrl();
         const model = this.getModelName();
-        const url = `${baseUrl}/v1/chat/completions`;
 
         const userContent = `Source: ${source}\nBroken Translation: ${target}\nError: ${errorMessage}\n\nPlease return ONLY the fixed translation string.`;
 
@@ -257,8 +261,7 @@ export class OllamaTranslationService extends BaseProvider {
         });
 
         if (response.status !== 200) {
-            const errorMsg = response.json?.error?.message || `HTTP ${response.status}`;
-            throw new Error(`Ollama API 错误: ${errorMsg}`);
+            throw getOllamaHttpError(response);
         }
 
         const content = response.json?.choices?.[0]?.message?.content;

@@ -1,6 +1,6 @@
 import { requestUrl, RequestUrlResponse } from "obsidian";
 import { t } from "src/locales";
-import { normalizeOpenAIUrl } from "./url-helper";
+import { normalizeOpenAIUrl, resolveLocalModelEndpoints } from "./url-helper";
 import { parseTranslationResponse } from "./response-parser";
 
 export interface DiagItem {
@@ -110,14 +110,16 @@ export class ConnectivityTester {
         this.addLog('Endpoint', `正在测试到 ${this.url} 的连通性 (引擎: ${this.engine})`);
 
         const startTime = Date.now();
-        const baseUrl = normalizeOpenAIUrl(this.url);
-        // 根据引擎类型选择默认测试地址
-        const defaultUrls: Record<string, string> = {
-            openai: 'https://api.openai.com/v1',
-            gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
-            ollama: 'http://localhost:11434/v1'
-        };
-        const testUrl = baseUrl || defaultUrls[this.engine] || defaultUrls.openai;
+        const localEndpoints = this.engine === 'ollama' ? resolveLocalModelEndpoints(this.url) : undefined;
+        const defaultUrl = this.engine === 'gemini'
+            ? 'https://generativelanguage.googleapis.com/v1beta/openai'
+            : 'https://api.openai.com/v1';
+        const baseUrl = localEndpoints ? undefined : normalizeOpenAIUrl(this.url) || defaultUrl;
+        const modelsUrl = localEndpoints?.modelsUrl ?? `${baseUrl}/models`;
+        const chatCompletionsUrl = localEndpoints?.chatCompletionsUrl ?? `${baseUrl}/chat/completions`;
+        const includeAuth = !localEndpoints;
+        const requestChatCompletion = (body: Record<string, unknown>) =>
+            this.safeRequest(chatCompletionsUrl, 'POST', includeAuth, body);
 
         try {
             // 启发式检查
@@ -127,24 +129,29 @@ export class ConnectivityTester {
                 this.addLog('Endpoint', '协议异常 (请检查 http/https 头)', 'warn');
             }
 
-            // Ollama 本地服务不走 /models 探测，而是直接 ping 根路径
-            const probeUrl = this.engine === 'ollama' ? `${testUrl.replace(/\/v1$/, '')}/api/tags` : `${testUrl}/models`;
-            const res = await this.safeRequest(probeUrl, 'GET', this.engine !== 'ollama');
+            let probeUrl = modelsUrl;
+            let res = await this.safeRequest(probeUrl, 'GET', includeAuth);
+            if (localEndpoints && (res.status === 404 || res.status === 405)) {
+                this.addLog('Endpoint', `兼容模型列表返回 HTTP ${res.status}，继续探测 Ollama 原生模型列表`);
+                probeUrl = localEndpoints.nativeModelsUrl;
+                res = await this.safeRequest(probeUrl, 'GET', includeAuth);
+            }
             const latency = Date.now() - startTime;
             report.endpoint.latency = latency;
+            const reportedUrl = baseUrl ?? probeUrl;
 
-            if (res.status >= 200 && res.status < 300 || [401, 403, 405, 429].includes(res.status)) {
-                report.endpoint.status = report.endpoint.status === 'warn' ? 'warn' : 'pass';
-                report.endpoint.value = `${testUrl} (${res.status})`;
-                this.addLog('Endpoint', `成功连通 (耗时: ${latency}ms, 状态码: ${res.status})`);
-            } else if (res.status === 404) {
+            if (res.status === 404 || (localEndpoints && res.status === 405)) {
                 report.endpoint.status = 'warn';
-                report.endpoint.value = `${testUrl} (${res.status})`;
+                report.endpoint.value = `${reportedUrl} (${res.status})`;
                 const tip404 = this.engine === 'gemini'
                     ? '端点返回 404，Gemini 使用 /v1beta 路径，请确认接口地址正确'
                     : (t('Settings.Ai.TestFail404') || '端点未找到，将继续后续测试...');
-                report.endpoint.tip = tip404;
-                this.addLog('Endpoint', `探测端点返回 404，忽略并继续...`, 'warn');
+                report.endpoint.tip = localEndpoints ? '模型列表端点不可用，将继续测试聊天接口。' : tip404;
+                this.addLog('Endpoint', `探测端点返回 ${res.status}，继续后续测试...`, 'warn');
+            } else if (res.status >= 200 && res.status < 300 || [401, 403, 405, 429].includes(res.status)) {
+                report.endpoint.status = report.endpoint.status === 'warn' ? 'warn' : 'pass';
+                report.endpoint.value = `${reportedUrl} (${res.status})`;
+                this.addLog('Endpoint', `成功连通 (耗时: ${latency}ms, 状态码: ${res.status})`);
             } else if (res.status === 406) {
                 report.endpoint.status = 'fail';
                 report.endpoint.tip = '检测到非 API 响应（收到 HTML 网页）。这通常是因为：\n1. 误填了服务商官网地址（如 https://openai.com）\n2. 接口路径不完整（确保包含 /v1 或对应后缀）\n3. 代理服务器（如 Clash）拦截并返回了登录/验证页面';
@@ -156,7 +163,7 @@ export class ConnectivityTester {
                 return report;
             } else {
                 report.endpoint.status = 'fail';
-                report.endpoint.tip = res.status === 404 ? '接口路径未找到 (404)。请确认地址是否包含 /v1 或服务商要求的特定后缀。' : `服务器返回异常状态码: ${res.status}`;
+                report.endpoint.tip = `服务器返回异常状态码: ${res.status}`;
                 report.endpoint.value = `HTTP ${res.status}`;
                 report.endpoint.rawResponse = res.text?.substring(0, 800);
                 report.overallStatus = 'failed';
@@ -208,15 +215,14 @@ export class ConnectivityTester {
         this.addLog('Auth', '尝试验证 API Key / Token 可用性');
 
         // Ollama 本地部署通常无需鉴权，直接跳过
-        if (this.engine === 'ollama') {
+        if (localEndpoints) {
             report.auth.status = 'pass';
             report.auth.value = '本地服务 (免鉴权)';
             report.auth.latency = 0;
             this.addLog('Auth', 'Ollama 本地引擎，跳过 API Key 鉴权');
         } else {
             const authStartTime = Date.now();
-            const authProbeUrl = `${testUrl}/models`;
-            const authRes = await this.safeRequest(authProbeUrl, 'GET', true);
+            const authRes = await this.safeRequest(modelsUrl, 'GET', true);
             report.auth.latency = Date.now() - authStartTime;
 
             if (authRes.status === 200) {
@@ -253,7 +259,9 @@ export class ConnectivityTester {
         if (!this.model) {
             report.model.status = 'warn';
             report.model.tip = '未填写模型名称，跳过模型可用性检测';
+            if (localEndpoints) report.overallStatus = 'warning';
             this.addLog('Model', '未填写模型名称，跳过模型可用性检测', 'warn');
+            onProgress?.(report);
             return report;
         }
 
@@ -262,7 +270,7 @@ export class ConnectivityTester {
         this.addLog('Model', `探测所选模型服务节点: [${this.model}]`);
 
         const modelStartTime = Date.now();
-        const modelRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, {
+        const modelRes = await requestChatCompletion({
             model: this.model,
             messages: [{ role: 'user', content: 'hi' }],
             max_tokens: 1
@@ -276,7 +284,9 @@ export class ConnectivityTester {
             report.model.status = 'fail';
             report.model.value = `HTTP ${modelRes.status}`;
             if (modelRes.status === 404) {
-                report.model.tip = `找不到模型 "${this.model}" (404)。请确模型名称拼写无误，且您的账号有权通过 API 访问该模型。`;
+                report.model.tip = localEndpoints
+                    ? '聊天接口或模型不可用 (404)。请检查服务地址和模型名称。'
+                    : `找不到模型 "${this.model}" (404)。请确模型名称拼写无误，且您的账号有权通过 API 访问该模型。`;
             } else if (modelRes.status === 400) {
                 report.model.tip = '请求格式错误 (400)。可能原因：\n1. 模型名称不正确\n2. 该模型不支持 /chat/completions 接口';
             } else {
@@ -284,7 +294,7 @@ export class ConnectivityTester {
             }
             report.model.rawResponse = modelRes.text?.substring(0, 1000);
             report.overallStatus = 'failed';
-            this.addLog('Model', `向模型发送探针被拒绝或找不到该模型，状态码 ${modelRes.status}`, 'error', modelRes.text?.substring(0, 1000));
+            this.addLog('Model', `聊天探测失败，状态码 ${modelRes.status}`, 'error', report.model.rawResponse);
             onProgress?.(report);
             return report;
         }
@@ -296,7 +306,7 @@ export class ConnectivityTester {
         this.addLog('SystemRole', '投递包含 system 前置角色的对白以测试其服从度');
 
         const sysRoleStartTime = Date.now();
-        const sysRoleRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, {
+        const sysRoleRes = await requestChatCompletion({
             model: this.model,
             messages: [
                 { role: 'system', content: 'You are a helpful assistant. Reply only with: OK' },
@@ -322,7 +332,7 @@ export class ConnectivityTester {
         report.jsonMode.status = 'testing';
         onProgress?.(report);
         this.addLog('Capabilities', '探测原生 JSON_OBJECT 强制输出特性适配程度');
-        const jsonModeRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, this.withReasoning({
+        const jsonModeRes = await requestChatCompletion(this.withReasoning({
             model: this.model,
             messages: [{ role: 'user', content: 'respond with json: {"ok":true}' }],
             response_format: { type: 'json_object' },
@@ -344,7 +354,7 @@ export class ConnectivityTester {
         report.jsonSchema.status = 'testing';
         onProgress?.(report);
         this.addLog('Capabilities', '探测高级特性：结构化输出 (JSON Schema 严格遵循)');
-        const jsonSchemaRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, this.withReasoning({
+        const jsonSchemaRes = await requestChatCompletion(this.withReasoning({
             model: this.model,
             messages: [{ role: 'user', content: 'respond with schema' }],
             response_format: {
@@ -434,7 +444,7 @@ export class ConnectivityTester {
 
         const transStartTime = Date.now();
         try {
-            const transRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, translationBody);
+            const transRes = await requestChatCompletion(translationBody);
             const transLatency = Date.now() - transStartTime;
             report.translation.latency = transLatency;
 
@@ -577,7 +587,7 @@ export class ConnectivityTester {
         });
 
         try {
-            const fixRes = await this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, fixBody);
+            const fixRes = await requestChatCompletion(fixBody);
             report.translationFix!.latency = Date.now() - fixStartTime;
             if (fixRes.status === 200) {
                 const content = (fixRes.json?.choices?.[0]?.message?.content || fixRes.text || '').trim();
@@ -616,7 +626,7 @@ export class ConnectivityTester {
                     max_tokens: 1
                 };
                 const burstPromises = Array.from({ length: burstCount }, () =>
-                    this.safeRequest(`${testUrl}/chat/completions`, 'POST', true, burstBody)
+                    requestChatCompletion(burstBody)
                 );
                 const burstResults = await Promise.all(burstPromises);
                 report.concurrency!.latency = Date.now() - burstStart;

@@ -31,7 +31,10 @@ function response(status, json) {
     return { status, json, text: JSON.stringify(json), headers: {} };
 }
 
-function fixture(reject, reasoningEffort = 'none') {
+function fixture(reject, {
+    url = 'https://fixture.invalid/v1', key = 'fixture-key', model = 'fixture-model',
+    engine = 'openai', reasoningEffort = 'none'
+} = {}) {
     const requests = [];
     const requestUrl = async (options) => {
         const body = options.body ? JSON.parse(options.body) : undefined;
@@ -61,8 +64,7 @@ function fixture(reject, reasoningEffort = 'none') {
         './response-parser': parser
     });
     const tester = new ConnectivityTester(
-        'https://fixture.invalid/v1', 'fixture-key', 'fixture-model',
-        'openai', 'text', 60000, '简体中文', 'Technical', reasoningEffort
+        url, key, model, engine, 'text', 60000, '简体中文', 'Technical', reasoningEffort
     );
     return { tester, requests };
 }
@@ -106,7 +108,7 @@ test('同一实例重新诊断时重新探测推理参数，拒绝状态不跨�
 test('自动推理配置不注入参数，也不因错误报文提及参数而重试', async () => {
     const f = fixture(({ body }) => body?.response_format
         ? response(400, { error: { message: 'Unknown parameter: reasoning_effort' } })
-        : undefined, 'auto');
+        : undefined, { reasoningEffort: 'auto' });
     const report = await f.tester.runDeepDiagnostic();
     assert.equal(report.translation.status, 'pass');
     assert.ok(f.requests.every(({ body }) => !body || !Object.hasOwn(body, 'reasoning_effort')));
@@ -168,5 +170,105 @@ for (const message of [
         const report = await f.tester.runDeepDiagnostic();
         assert.equal(report.overallStatus, 'healthy');
         assert.equal(f.requests.filter(({ body }) => body?.reasoning_effort).length, 1);
+    });
+}
+
+const plain404 = { status: 404, text: '404 page not found', headers: {} };
+
+const localUrlCases = [
+    ...['', '/', '/v1', '/v1/'].map(suffix => [`http://localhost:11434${suffix}`, 'http://localhost:11434/v1']),
+    [' ', 'http://localhost:11434/v1'],
+    ['https://fixture.invalid/gateway/chat', 'https://fixture.invalid/gateway/chat/v1'],
+    ['https://fixture.invalid/gateway/chat/v1/chat/completions', 'https://fixture.invalid/gateway/chat/v1'],
+    ['http://localhost:1234/v1/models', 'http://localhost:1234/v1']
+];
+
+for (const [url, api] of localUrlCases) {
+    test(`本地诊断统一请求路径且无需鉴权（${url.trim() || '默认地址'}）`, async () => {
+        const modelList = `${api}/models`;
+        const chat = `${api}/chat/completions`;
+        const f = fixture(request => {
+            if ('Authorization' in request.headers) return response(403, {});
+            const isExpected = request.method === 'GET' ? request.url === modelList : request.url === chat;
+            return isExpected ? undefined : plain404;
+        }, { url, engine: 'ollama', key: '' });
+
+        const report = await f.tester.runDeepDiagnostic();
+        assert.deepEqual(f.requests.filter(({ method }) => method === 'GET').map(({ url }) => url), [modelList]);
+        const chatRequests = f.requests.filter(({ method }) => method === 'POST');
+        assert.ok(chatRequests.length > 0);
+        assert.ok(chatRequests.every(({ url }) => url === chat));
+        assert.ok(f.requests.every(({ headers }) => !('Authorization' in headers)));
+        assert.equal(report.overallStatus, 'healthy');
+        assert.equal(report.translation.status, 'pass');
+        assert.equal(report.translationFix.status, 'pass');
+    });
+}
+
+for (const status of [404, 405, 401, 403, 429, 500]) {
+    const canFallBack = status === 404 || status === 405;
+    const action = canFallBack ? '回退原生模型端点' : '保留兼容端点的探测结果';
+    test(`本地模型端点返回 HTTP ${status} 时${action}`, async () => {
+        const base = 'https://fixture.invalid/gateway';
+        const modelList = `${base}/v1/models`;
+        const nativeList = `${base}/api/tags`;
+        const f = fixture(({ url }) => {
+            if (url === modelList) return response(status, {});
+            if (url === nativeList) return response(200, { models: [{ name: 'fixture-model' }] });
+            return undefined;
+        }, { url: `${base}/v1/`, engine: 'ollama', key: '' });
+
+        const report = await f.tester.runDeepDiagnostic();
+        const expected = canFallBack ? [modelList, nativeList] : [modelList];
+        assert.deepEqual(f.requests.filter(({ method }) => method === 'GET').map(({ url }) => url), expected);
+        assert.match(report.endpoint.value, new RegExp(`\\b${canFallBack ? 200 : status}\\b`));
+        if (canFallBack) assert.equal(report.overallStatus, 'healthy');
+    });
+}
+
+test('本地未选择模型时只报告服务探测结果，不显示全项通过', async () => {
+    const f = fixture(undefined, { engine: 'ollama', key: '', model: '' });
+    const report = await f.tester.runDeepDiagnostic();
+    assert.equal(report.endpoint.status, 'pass');
+    assert.equal(report.model.status, 'warn');
+    assert.notEqual(report.overallStatus, 'healthy');
+    assert.ok(f.requests.every(({ method }) => method === 'GET'));
+});
+
+test('本地聊天接口的纯文本 404 保留 HTTP 状态并提示检查地址', async () => {
+    const f = fixture(({ method }) => method === 'POST' ? plain404 : undefined, { engine: 'ollama', key: '' });
+    const report = await f.tester.runDeepDiagnostic();
+    assert.equal(report.overallStatus, 'failed');
+    assert.equal(report.model.value, 'HTTP 404');
+    assert.equal(report.model.rawResponse, '404 page not found');
+    assert.match(report.model.tip, /地址|端点|接口/);
+    assert.doesNotMatch(report.model.tip, /找不到模型/);
+});
+
+test('本地聊天接口返回模型错误时保留服务端详情', async () => {
+    const error = response(404, { error: { code: 'model_not_found', message: 'fixture-model is unavailable' } });
+    const f = fixture(({ method }) => method === 'POST' ? error : undefined, { engine: 'ollama', key: '' });
+
+    const report = await f.tester.runDeepDiagnostic();
+    assert.equal(report.overallStatus, 'failed');
+    assert.equal(report.model.value, 'HTTP 404');
+    assert.equal(report.model.rawResponse, error.text);
+});
+
+for (const [engine, api] of [
+    ['openai', 'https://fixture.invalid/api/paas/v4'],
+    ['gemini', 'https://fixture.invalid/v1beta/openai']
+]) {
+    test(`${engine} 诊断保留现有版本路径和鉴权`, async () => {
+        const f = fixture(undefined, { url: `${api}/chat/completions`, engine });
+        const report = await f.tester.runDeepDiagnostic();
+        assert.equal(report.overallStatus, 'healthy');
+        const modelRequests = f.requests.filter(({ method }) => method === 'GET');
+        assert.equal(modelRequests.length, 2);
+        assert.ok(modelRequests.every(({ url }) => url === `${api}/models`));
+        assert.ok(f.requests.every(({ headers }) => headers.Authorization === 'Bearer fixture-key'));
+        const chatRequests = f.requests.filter(({ method }) => method === 'POST');
+        assert.ok(chatRequests.length > 0);
+        assert.ok(chatRequests.every(({ url }) => url === `${api}/chat/completions`));
     });
 }

@@ -5,7 +5,7 @@ import { ConnectivityTester } from "src/utils/ai/connectivity-tester";
 import { DiagnosticModal } from "./diagnostic-modal";
 import { LLM_PROVIDERS, LLMProviderConfig } from "../../ai/constants";
 import { I18nSettings, LLMProfile } from "../data";
-import { OllamaTranslationService, OLLAMA_DEFAULT_URL } from "src/ai/ollama-translation-service";
+import { OllamaTranslationService } from "src/ai/ollama-translation-service";
 import { fetchOpenAICompatibleModels, clearModelCache } from "src/utils/ai/model-fetcher";
 
 export default class I18nLLMGeneric extends BaseSetting {
@@ -205,7 +205,7 @@ export default class I18nLLMGeneric extends BaseSetting {
 
                             let fetchedModels: string[];
                             if (providerId === 'ollama') {
-                                fetchedModels = await OllamaTranslationService.fetchModels(activeProfile.url || OLLAMA_DEFAULT_URL);
+                                fetchedModels = await OllamaTranslationService.fetchModels(activeProfile.url);
                             } else {
                                 fetchedModels = await fetchOpenAICompatibleModels(
                                     activeProfile.url || this.config.baseUrl,
@@ -247,7 +247,7 @@ export default class I18nLLMGeneric extends BaseSetting {
             // 内置预设必然随服务商迭代而腐烂，只应作为兜底而非主数据源。
             let finalModels = models;
             if (providerId === 'ollama') {
-                const local = await OllamaTranslationService.fetchModels(activeProfile.url || OLLAMA_DEFAULT_URL);
+                const local = await OllamaTranslationService.fetchModels(activeProfile.url);
                 if (local.length > 0) finalModels = local;
             } else if (this.config.engine === 'openai') {
                 const live = await fetchOpenAICompatibleModels(
