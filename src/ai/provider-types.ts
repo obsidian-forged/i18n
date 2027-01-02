@@ -9,7 +9,7 @@ import { RegexItem, AstItem } from '../views/plugin_editor/types';
 import { ThemeTranslationItem } from '../views/theme_editor/types';
 
 /** Provider 类型枚举 */
-export type ProviderType = 'openai' | 'gemini' | 'ollama' | 'deepseek' | 'zhipu' | 'moonshot' | 'aliyun' | 'baidu' | 'bytedance' | 'groq' | 'siliconflow' | 'openrouter' | 'deepinfra' | 'mistral' | 'minimax' | 'stepfun';
+export type ProviderType = 'openai' | 'gemini' | 'ollama' | 'deepseek' | 'zhipu' | 'moonshot' | 'aliyun' | 'baidu' | 'bytedance' | 'groq' | 'siliconflow' | 'openrouter' | 'deepinfra' | 'mistral' | 'minimax' | 'stepfun' | 'aiapi-network';
 
 /** Provider 枚举值映射（与 settings.llmApi 对应的数字） */
 export const PROVIDER_ID_MAP: Record<number, ProviderType> = {
@@ -29,6 +29,7 @@ export const PROVIDER_ID_MAP: Record<number, ProviderType> = {
     14: 'mistral',
     15: 'minimax',
     16: 'stepfun',
+    17: 'aiapi-network',
 };
 
 /** 批次完成回调 (Regex) */
