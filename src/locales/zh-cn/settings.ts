@@ -338,6 +338,9 @@ export default {
         // ── StepFun 专属 ──
         StepfunKeyTitle: "阶跃星辰 (StepFun) 密钥",
         StepfunModelDesc: "选择或输入阶跃星辰模型 (如 step-2-mini)。",
+        // ── AI API 专属 ──
+        AiapiNetworkKeyTitle: "AI API (aiapi.network) 密钥",
+        AiapiNetworkModelDesc: "选择或输入 AI API 支持的模型 (如 glm-5.3-flash)。",
     },
     Share: {
         AuthTitle: "远程仓库",

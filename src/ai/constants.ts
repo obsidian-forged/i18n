@@ -238,5 +238,16 @@ export const LLM_PROVIDERS: Record<string, LLMProviderConfig> = {
         models: ['step-3', 'step-2-16k', 'step-2-mini', 'step-1-8k', 'step-1-32k'],
         labelKey: 'Stepfun',
         homepage: 'https://platform.stepfun.com/'
+    },
+    'aiapi-network': {
+        id: 'aiapi-network',
+        name: 'AI API (aiapi.network)',
+        category: 'aggregated',
+        engine: 'openai',
+        baseUrl: 'https://api.aiapi.network/v1',
+        defaultModel: 'glm-5.3-flash',
+        models: ['glm-5.3-flash', 'glm-5.4', 'gpt-6.1-terra'],
+        labelKey: 'AiapiNetwork',
+        homepage: 'https://aiapi.network/keys'
     }
 };

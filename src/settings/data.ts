@@ -125,6 +125,10 @@ export interface I18nSettings {
     llmStepfunProfiles: LLMProfile[];
     llmStepfunActiveProfileId: string;
 
+    // AI API (ID: 17)
+    llmAiapiNetworkProfiles: LLMProfile[];
+    llmAiapiNetworkActiveProfileId: string;
+
     llmUseCustomPrice: boolean;
     llmPriceInputCustom: number;
     llmPriceOutputCustom: number;
@@ -175,6 +179,10 @@ export interface I18nSettings {
     // StepFun 专属配置
     llmStepfunKey: string;
     llmStepfunModel: string;
+
+    // AI API 专属配置
+    llmAiapiNetworkKey: string;
+    llmAiapiNetworkModel: string;
 
     // ==============================
     // 沉浸式翻译配置 (IMT)
@@ -522,6 +530,21 @@ export const DEFAULT_SETTINGS: I18nSettings = {
         priceOutput: 0
     }],
     llmStepfunActiveProfileId: 'default',
+
+    // AI API 专属配置
+    llmAiapiNetworkKey: '',
+    llmAiapiNetworkModel: LLM_PROVIDERS['aiapi-network'].defaultModel,
+    llmAiapiNetworkProfiles: [{
+        id: 'default',
+        name: 'Default',
+        url: LLM_PROVIDERS['aiapi-network'].baseUrl || '',
+        key: '',
+        model: LLM_PROVIDERS['aiapi-network'].defaultModel,
+        useCustomPrice: false,
+        priceInput: 0,
+        priceOutput: 0
+    }],
+    llmAiapiNetworkActiveProfileId: 'default',
 
     // ==============================
     // 沉浸式翻译配置 (IMT)
